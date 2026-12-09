@@ -1,0 +1,27 @@
+/* Google Fonts import MUST come before @import "tailwindcss" */
+@import url('https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@300;400;500;600;700&display=swap');
+@import "tailwindcss";
+
+/* Custom design tokens via @theme (Tailwind v4 CSS-first config) */
+@theme {
+  --color-bg: #111318;
+  --color-surface: #1C2028;
+  --color-accent: #00D4FF;
+  --color-text: #F0F4F8;
+  --color-text-muted: #8B95A3;
+  --color-border: #2A3040;
+  --font-sans: 'Space Grotesk', system-ui, sans-serif;
+}
+
+body {
+  background-color: #111318;
+  color: #F0F4F8;
+  font-family: 'Space Grotesk', system-ui, sans-serif;
+  margin: 0;
+}
+
+#root {
+  min-height: 100dvh;
+  display: flex;
+  flex-direction: column;
+}
