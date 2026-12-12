@@ -4,18 +4,22 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "echo \"Error: no test specified\" && exit 1",
+    "dev": "tsx watch src/index.ts",
+    "build": "tsc"
   },
   "keywords": [],
   "author": "",
   "license": "ISC",
-  "type": "commonjs",
+  "type": "module",
   "dependencies": {
+    "@neondatabase/serverless": "^1.2.2",
     "cors": "^2.8.6",
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
     "ioredis": "^6.1.1",
     "lib0": "^0.2.120",
+    "nanoid": "^6.0.2",
     "pg": "^8.23.1",
     "ws": "^8.23.1",
     "y-protocols": "^1.0.7",
