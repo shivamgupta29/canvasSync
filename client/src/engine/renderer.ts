@@ -1,4 +1,5 @@
 import type { BoundingBox, BoardElement, RectElement, StrokeElement } from '../types/board';
+import type { RemotePeer } from '../sync/useYjsBoard';
 
 export function renderElement(
   ctx: CanvasRenderingContext2D,
@@ -96,4 +97,48 @@ export function renderSelectionBox(
   }
 
   ctx.restore();
+}
+
+export function renderRemoteCursors(
+  ctx: CanvasRenderingContext2D,
+  peers: Map<string, RemotePeer>,
+  zoom: number
+) {
+  peers.forEach((peer) => {
+    if (!peer.cursor || !peer.targetCursor) return;
+
+    // Linear interpolation (lerp) for silky 60FPS cursor gliding
+    peer.cursor.x += (peer.targetCursor.x - peer.cursor.x) * 0.35;
+    peer.cursor.y += (peer.targetCursor.y - peer.cursor.y) * 0.35;
+
+    const { x, y } = peer.cursor;
+    const scale = 1 / zoom; // Keep cursor & badge constant screen size
+
+    ctx.save();
+    ctx.translate(x, y);
+    ctx.scale(scale, scale);
+
+    // Draw pointer arrow
+    ctx.fillStyle = peer.color;
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(0, 16);
+    ctx.lineTo(4.5, 12.5);
+    ctx.lineTo(11, 12.5);
+    ctx.closePath();
+    ctx.fill();
+
+    // Draw username pill
+    ctx.font = '600 11px sans-serif';
+    const textWidth = ctx.measureText(peer.name).width;
+    ctx.fillStyle = peer.color;
+    ctx.beginPath();
+    ctx.roundRect(10, 12, textWidth + 12, 20, 6);
+    ctx.fill();
+
+    ctx.fillStyle = '#ffffff';
+    ctx.fillText(peer.name, 16, 25);
+
+    ctx.restore();
+  });
 }

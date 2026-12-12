@@ -9,7 +9,11 @@ import type {
   ToolType,
 } from '../types/board';
 import { getViewportBounds, screenToWorld, zoomAtPoint } from '../engine/camera';
-import { renderElement, renderSelectionBox } from '../engine/renderer';
+import {
+  renderElement,
+  renderRemoteCursors,
+  renderSelectionBox,
+} from '../engine/renderer';
 import {
   getElementBounds,
   isPointInElement,
@@ -18,6 +22,7 @@ import {
 } from '../engine/geometry';
 import { Quadtree } from '../engine/quadtree';
 import { HistoryManager } from '../engine/history';
+import { useYjsBoard } from '../sync/useYjsBoard';
 import { Toolbar } from './ToolBar';
 
 const WORLD_BOUNDS = {
@@ -27,7 +32,19 @@ const WORLD_BOUNDS = {
   maxY: 50000,
 };
 
+function getRoomIdFromUrl(): string {
+  const params = new URLSearchParams(window.location.search);
+  let room = params.get('room');
+  if (!room) {
+    room = nanoid(8);
+    params.set('room', room);
+    window.history.replaceState({}, '', `?${params.toString()}`);
+  }
+  return room;
+}
+
 export const WhiteboardCanvas: React.FC = () => {
+  const [roomId] = useState(getRoomIdFromUrl);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
   // Camera & Pan/Zoom refs
@@ -35,6 +52,7 @@ export const WhiteboardCanvas: React.FC = () => {
   const isPanningRef = useRef(false);
   const isSpacePressedRef = useRef(false);
   const lastPointerRef = useRef<Point>({ x: 0, y: 0 });
+  const lastCursorSentRef = useRef<number>(0);
 
   // Board State, Spatial Index & Command History refs
   const elementsRef = useRef<BoardElement[]>([]);
@@ -59,14 +77,6 @@ export const WhiteboardCanvas: React.FC = () => {
   const [compressionStat, setCompressionStat] = useState<string | null>(null);
   const [historyState, setHistoryState] = useState({ canUndo: false, canRedo: false });
 
-  const syncUiState = useCallback(() => {
-    setElementCount(elementsRef.current.length);
-    setHistoryState({
-      canUndo: historyRef.current.canUndo,
-      canRedo: historyRef.current.canRedo,
-    });
-  }, []);
-
   const rebuildSpatialIndex = useCallback(() => {
     const qt = new Quadtree(WORLD_BOUNDS);
     for (const el of elementsRef.current) {
@@ -75,44 +85,69 @@ export const WhiteboardCanvas: React.FC = () => {
     quadtreeRef.current = qt;
   }, []);
 
-  // Undo & Redo Handlers
+  // Callback triggered whenever local OR remote Yjs updates arrive
+  const handleRemoteOrLocalElements = useCallback(
+    (updatedElements: BoardElement[]) => {
+      elementsRef.current = updatedElements;
+      rebuildSpatialIndex();
+      setElementCount(updatedElements.length);
+    },
+    [rebuildSpatialIndex]
+  );
+
+  const {
+    doc,
+    yElements,
+    localUser,
+    peersRef,
+    connectionStatus,
+    peerCount,
+    broadcastPresence,
+  } = useYjsBoard(roomId, handleRemoteOrLocalElements);
+
+  const syncHistoryUi = useCallback(() => {
+    setHistoryState({
+      canUndo: historyRef.current.canUndo,
+      canRedo: historyRef.current.canRedo,
+    });
+  }, []);
+
+  // Per-User Multiplayer Undo & Redo via Y.Map mutations
   const handleUndo = useCallback(() => {
     const cmd = historyRef.current.undo();
     if (!cmd) return;
 
-    if (cmd.type === 'add') {
-      elementsRef.current = elementsRef.current.filter((el) => el.id !== cmd.elementId);
-      if (selectedIdRef.current === cmd.elementId) selectedIdRef.current = null;
-    } else if (cmd.type === 'delete' && cmd.before) {
-      elementsRef.current.push(cmd.before);
-    } else if (cmd.type === 'update' && cmd.before) {
-      elementsRef.current = elementsRef.current.map((el) =>
-        el.id === cmd.elementId ? cmd.before! : el
-      );
-    }
+    doc.transact(() => {
+      if (cmd.type === 'add') {
+        yElements.delete(cmd.elementId);
+        if (selectedIdRef.current === cmd.elementId) selectedIdRef.current = null;
+      } else if (cmd.type === 'delete' && cmd.before) {
+        yElements.set(cmd.elementId, cmd.before);
+      } else if (cmd.type === 'update' && cmd.before) {
+        yElements.set(cmd.elementId, cmd.before);
+      }
+    });
 
-    rebuildSpatialIndex();
-    syncUiState();
-  }, [rebuildSpatialIndex, syncUiState]);
+    syncHistoryUi();
+  }, [doc, yElements, syncHistoryUi]);
 
   const handleRedo = useCallback(() => {
     const cmd = historyRef.current.redo();
     if (!cmd) return;
 
-    if (cmd.type === 'add' && cmd.after) {
-      elementsRef.current.push(cmd.after);
-    } else if (cmd.type === 'delete') {
-      elementsRef.current = elementsRef.current.filter((el) => el.id !== cmd.elementId);
-      if (selectedIdRef.current === cmd.elementId) selectedIdRef.current = null;
-    } else if (cmd.type === 'update' && cmd.after) {
-      elementsRef.current = elementsRef.current.map((el) =>
-        el.id === cmd.elementId ? cmd.after! : el
-      );
-    }
+    doc.transact(() => {
+      if (cmd.type === 'add' && cmd.after) {
+        yElements.set(cmd.elementId, cmd.after);
+      } else if (cmd.type === 'delete') {
+        yElements.delete(cmd.elementId);
+        if (selectedIdRef.current === cmd.elementId) selectedIdRef.current = null;
+      } else if (cmd.type === 'update' && cmd.after) {
+        yElements.set(cmd.elementId, cmd.after);
+      }
+    });
 
-    rebuildSpatialIndex();
-    syncUiState();
-  }, [rebuildSpatialIndex, syncUiState]);
+    syncHistoryUi();
+  }, [doc, yElements, syncHistoryUi]);
 
   // 1. High-DPI Resize
   useEffect(() => {
@@ -137,7 +172,6 @@ export const WhiteboardCanvas: React.FC = () => {
   // 2. Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      // Undo / Redo
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
         e.preventDefault();
         if (e.shiftKey) handleRedo();
@@ -165,18 +199,17 @@ export const WhiteboardCanvas: React.FC = () => {
         (e.key === 'Backspace' || e.key === 'Delete') &&
         selectedIdRef.current
       ) {
-        const target = elementsRef.current.find((el) => el.id === selectedIdRef.current);
+        const target = yElements.get(selectedIdRef.current);
         if (target) {
           historyRef.current.push({
             type: 'delete',
             elementId: target.id,
-            before: target,
+            before: structuredClone(target),
             after: null,
           });
-          elementsRef.current = elementsRef.current.filter((el) => el.id !== target.id);
+          yElements.delete(target.id);
           selectedIdRef.current = null;
-          rebuildSpatialIndex();
-          syncUiState();
+          syncHistoryUi();
         }
       }
     };
@@ -195,7 +228,7 @@ export const WhiteboardCanvas: React.FC = () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [handleUndo, handleRedo, rebuildSpatialIndex, syncUiState]);
+  }, [handleUndo, handleRedo, yElements, syncHistoryUi]);
 
   // 3. Infinite Dot Grid
   const drawGrid = useCallback(
@@ -225,7 +258,7 @@ export const WhiteboardCanvas: React.FC = () => {
     []
   );
 
-  // 4. 60FPS Render Loop with Quadtree Viewport Culling
+  // 4. 60FPS Render Loop (Quadtree Culling + Remote Cursors)
   useEffect(() => {
     let animationFrameId: number;
 
@@ -248,11 +281,8 @@ export const WhiteboardCanvas: React.FC = () => {
 
         drawGrid(ctx, width, height, camera);
 
-        // Query Quadtree for ONLY elements visible inside current camera viewport
         const viewportBounds = getViewportBounds(camera, width, height);
         const visibleElements = quadtreeRef.current.query(viewportBounds);
-
-        // Preserve original draw z-order
         const visibleSet = new Set(visibleElements.map((el) => el.id));
         let renderedCount = 0;
 
@@ -270,10 +300,12 @@ export const WhiteboardCanvas: React.FC = () => {
           setVisibleCount(renderedCount);
         }
 
-        // Render active draft on top
         if (draftElementRef.current) {
           renderElement(ctx, draftElementRef.current);
         }
+
+        // Render live multiplayer cursors on top
+        renderRemoteCursors(ctx, peersRef.current, camera.zoom);
 
         ctx.restore();
       }
@@ -282,7 +314,7 @@ export const WhiteboardCanvas: React.FC = () => {
 
     animationFrameId = requestAnimationFrame(render);
     return () => cancelAnimationFrame(animationFrameId);
-  }, [drawGrid]);
+  }, [drawGrid, peersRef]);
 
   // 5. Pointer Handlers
   const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -321,24 +353,24 @@ export const WhiteboardCanvas: React.FC = () => {
         isDraggingSelectionRef.current = false;
         moveStartSnapshotRef.current = null;
       }
+      broadcastPresence(worldPoint, selectedIdRef.current);
       return;
     }
 
     selectedIdRef.current = null;
 
     if (activeTool === 'pen') {
-      const newStroke: StrokeElement = {
+      draftElementRef.current = {
         id: nanoid(),
         type: 'stroke',
         color: activeColor,
         strokeWidth,
         points: [worldPoint],
-        createdBy: 'local-user',
+        createdBy: localUser.clientId,
         updatedAt: Date.now(),
-      };
-      draftElementRef.current = newStroke;
+      } satisfies StrokeElement;
     } else if (activeTool === 'rect') {
-      const newRect: RectElement = {
+      draftElementRef.current = {
         id: nanoid(),
         type: 'rect',
         color: activeColor,
@@ -347,15 +379,22 @@ export const WhiteboardCanvas: React.FC = () => {
         y: worldPoint.y,
         width: 0,
         height: 0,
-        createdBy: 'local-user',
+        createdBy: localUser.clientId,
         updatedAt: Date.now(),
-      };
-      draftElementRef.current = newRect;
+      } satisfies RectElement;
     }
   };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const currentScreen = { x: e.clientX, y: e.clientY };
+    const currentWorld = screenToWorld(currentScreen, cameraRef.current);
+
+    // Throttle cursor telemetry to ~30Hz (every 33ms)
+    const now = performance.now();
+    if (now - lastCursorSentRef.current > 33) {
+      broadcastPresence(currentWorld, selectedIdRef.current);
+      lastCursorSentRef.current = now;
+    }
 
     if (isPanningRef.current) {
       const dx = currentScreen.x - lastPointerRef.current.x;
@@ -373,8 +412,6 @@ export const WhiteboardCanvas: React.FC = () => {
     const startWorld = dragStartWorldRef.current;
     if (!startWorld) return;
 
-    const currentWorld = screenToWorld(currentScreen, cameraRef.current);
-
     if (
       activeTool === 'select' &&
       isDraggingSelectionRef.current &&
@@ -383,9 +420,10 @@ export const WhiteboardCanvas: React.FC = () => {
       const dx = currentWorld.x - startWorld.x;
       const dy = currentWorld.y - startWorld.y;
 
-      elementsRef.current = elementsRef.current.map((el) =>
-        el.id === selectedIdRef.current ? translateElement(el, dx, dy) : el
-      );
+      const currentEl = yElements.get(selectedIdRef.current);
+      if (currentEl) {
+        yElements.set(selectedIdRef.current, translateElement(currentEl, dx, dy));
+      }
       dragStartWorldRef.current = currentWorld;
       return;
     }
@@ -412,9 +450,8 @@ export const WhiteboardCanvas: React.FC = () => {
       return;
     }
 
-    // Finalize drag-to-move command in Undo History & Quadtree
     if (isDraggingSelectionRef.current && selectedIdRef.current && moveStartSnapshotRef.current) {
-      const movedElement = elementsRef.current.find((el) => el.id === selectedIdRef.current);
+      const movedElement = yElements.get(selectedIdRef.current);
       if (movedElement) {
         historyRef.current.push({
           type: 'update',
@@ -422,8 +459,7 @@ export const WhiteboardCanvas: React.FC = () => {
           before: moveStartSnapshotRef.current,
           after: structuredClone(movedElement),
         });
-        rebuildSpatialIndex();
-        syncUiState();
+        syncHistoryUi();
       }
       isDraggingSelectionRef.current = false;
       moveStartSnapshotRef.current = null;
@@ -440,7 +476,8 @@ export const WhiteboardCanvas: React.FC = () => {
         setCompressionStat(`RDP: ${rawCount} → ${compressedCount} pts (-${savedPct}%)`);
       }
 
-      elementsRef.current.push(finalized);
+      // Commit to shared Yjs CRDT Map
+      yElements.set(finalized.id, finalized);
       historyRef.current.push({
         type: 'add',
         elementId: finalized.id,
@@ -449,8 +486,7 @@ export const WhiteboardCanvas: React.FC = () => {
       });
 
       draftElementRef.current = null;
-      rebuildSpatialIndex();
-      syncUiState();
+      syncHistoryUi();
     }
 
     dragStartWorldRef.current = null;
@@ -468,12 +504,13 @@ export const WhiteboardCanvas: React.FC = () => {
   };
 
   const handleClearBoard = () => {
-    elementsRef.current = [];
+    doc.transact(() => {
+      yElements.clear();
+    });
     draftElementRef.current = null;
     selectedIdRef.current = null;
     historyRef.current.clear();
-    rebuildSpatialIndex();
-    syncUiState();
+    syncHistoryUi();
     setCompressionStat(null);
   };
 
@@ -492,6 +529,26 @@ export const WhiteboardCanvas: React.FC = () => {
         canRedo={historyState.canRedo}
         onClearBoard={handleClearBoard}
       />
+
+      {/* Room & Multiplayer Status Pill */}
+      <div className="fixed top-4 right-4 z-10 bg-white/95 backdrop-blur border border-slate-200 shadow-sm rounded-xl px-3 py-2 text-xs flex items-center gap-3">
+        <span className="flex items-center gap-1.5 font-medium text-slate-700">
+          <span
+            className={`w-2 h-2 rounded-full ${
+              connectionStatus === 'connected'
+                ? 'bg-emerald-500'
+                : connectionStatus === 'connecting'
+                ? 'bg-amber-400'
+                : 'bg-red-500'
+            }`}
+          />
+          Room: <code className="font-mono font-bold">{roomId}</code>
+        </span>
+        <span className="text-slate-300">|</span>
+        <span className="text-slate-600">
+          {peerCount + 1} online ({localUser.name})
+        </span>
+      </div>
 
       <canvas
         ref={canvasRef}
@@ -512,9 +569,6 @@ export const WhiteboardCanvas: React.FC = () => {
         {compressionStat && (
           <span className="text-emerald-600 font-semibold">{compressionStat}</span>
         )}
-        <span className="text-slate-400">
-          [V] Select • [P] Pen • [R] Rect • [Ctrl+Z] Undo
-        </span>
       </div>
     </div>
   );
