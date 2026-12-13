@@ -1,5 +1,7 @@
 # CanvasSync — Real-Time Collaborative Whiteboard
 
+**Live Demo:** [https://canvassync-alpha.vercel.app/](https://canvassync-alpha.vercel.app/)
+
 A high-performance, infinite-canvas multiplayer whiteboard engineered from scratch with **HTML5 Canvas**, **TypeScript**, **WebSockets**, and **CRDTs**. Designed for low-latency collaboration, smooth 60 FPS rendering at scale, and conflict-free concurrent editing.
 
 ---
