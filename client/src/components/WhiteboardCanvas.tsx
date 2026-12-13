@@ -6,6 +6,7 @@ import type {
   Point,
   RectElement,
   StrokeElement,
+  TextElement,
   ToolType,
 } from '../types/board';
 import { getViewportBounds, screenToWorld, zoomAtPoint } from '../engine/camera';
@@ -22,6 +23,7 @@ import {
 } from '../engine/geometry';
 import { Quadtree } from '../engine/quadtree';
 import { HistoryManager } from '../engine/history';
+import { exportBoardAsPng, exportBoardAsJson } from '../engine/export';
 import { useYjsBoard } from '../sync/useYjsBoard';
 import { Toolbar } from './ToolBar';
 
@@ -195,6 +197,9 @@ export const WhiteboardCanvas: React.FC = () => {
       } else if (e.key.toLowerCase() === 'r') {
         selectedIdRef.current = null;
         setActiveTool('rect');
+      } else if (e.key.toLowerCase() === 't') {
+        selectedIdRef.current = null;
+        setActiveTool('text');
       } else if (
         (e.key === 'Backspace' || e.key === 'Delete') &&
         selectedIdRef.current
@@ -382,6 +387,32 @@ export const WhiteboardCanvas: React.FC = () => {
         createdBy: localUser.clientId,
         updatedAt: Date.now(),
       } satisfies RectElement;
+    } else if (activeTool === 'text') {
+      const text = window.prompt('Enter text:');
+      if (text && text.trim()) {
+        const newText: TextElement = {
+          id: nanoid(),
+          type: 'text',
+          color: activeColor,
+          strokeWidth,
+          x: worldPoint.x,
+          y: worldPoint.y,
+          text: text.trim(),
+          fontSize: 20,
+          createdBy: localUser.clientId,
+          updatedAt: Date.now(),
+        };
+        yElements.set(newText.id, newText);
+        historyRef.current.push({
+          type: 'add',
+          elementId: newText.id,
+          before: null,
+          after: structuredClone(newText),
+        });
+        syncHistoryUi();
+      }
+      setActiveTool('select');
+      dragStartWorldRef.current = null;
     }
   };
 
@@ -527,6 +558,8 @@ export const WhiteboardCanvas: React.FC = () => {
         onRedo={handleRedo}
         canUndo={historyState.canUndo}
         canRedo={historyState.canRedo}
+        onExportPng={() => exportBoardAsPng(elementsRef.current, roomId)}
+        onExportJson={() => exportBoardAsJson(elementsRef.current, roomId)}
         onClearBoard={handleClearBoard}
       />
 

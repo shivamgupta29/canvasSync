@@ -1,5 +1,15 @@
 import React from 'react';
-import { Pencil, Square, MousePointer2, Trash2, Undo2, Redo2 } from 'lucide-react';
+import {
+  Pencil,
+  Square,
+  Type,
+  MousePointer2,
+  Trash2,
+  Undo2,
+  Redo2,
+  Download,
+  FileJson,
+} from 'lucide-react';
 import type { ToolType } from '../types/board';
 
 interface ToolbarProps {
@@ -13,6 +23,8 @@ interface ToolbarProps {
   onRedo: () => void;
   canUndo: boolean;
   canRedo: boolean;
+  onExportPng: () => void;
+  onExportJson: () => void;
   onClearBoard: () => void;
 }
 
@@ -30,6 +42,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
   onRedo,
   canUndo,
   canRedo,
+  onExportPng,
+  onExportJson,
   onClearBoard,
 }) => {
   return (
@@ -71,6 +85,18 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         >
           <Square size={18} />
         </button>
+
+        <button
+          onClick={() => setActiveTool('text')}
+          title="Text (T)"
+          className={`p-2 rounded-xl transition ${
+            activeTool === 'text'
+              ? 'bg-blue-100 text-blue-600'
+              : 'text-slate-600 hover:bg-slate-100'
+          }`}
+        >
+          <Type size={18} />
+        </button>
       </div>
 
       {/* Color Swatches */}
@@ -109,8 +135,8 @@ export const Toolbar: React.FC<ToolbarProps> = ({
         ))}
       </div>
 
-      {/* Undo / Redo & Clear */}
-      <div className="flex items-center gap-1">
+      {/* Undo / Redo */}
+      <div className="flex items-center gap-1 pr-3 border-r border-slate-200">
         <button
           onClick={onUndo}
           disabled={!canUndo}
@@ -127,6 +153,25 @@ export const Toolbar: React.FC<ToolbarProps> = ({
           className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 disabled:opacity-30 disabled:pointer-events-none transition"
         >
           <Redo2 size={18} />
+        </button>
+      </div>
+
+      {/* Export & Clear */}
+      <div className="flex items-center gap-1">
+        <button
+          onClick={onExportPng}
+          title="Export as PNG"
+          className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 transition"
+        >
+          <Download size={18} />
+        </button>
+
+        <button
+          onClick={onExportJson}
+          title="Export as JSON"
+          className="p-2 rounded-xl text-slate-600 hover:bg-slate-100 transition"
+        >
+          <FileJson size={18} />
         </button>
 
         <button
