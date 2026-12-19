@@ -30,9 +30,14 @@ A high-performance, infinite-canvas multiplayer whiteboard engineered from scrat
 
 ---
 
-## Architecture & Engineering Solutions
+## Architecture & Trade-offs
 
-To handle thousands of vector objects and high-frequency cursor telemetry without degrading frame rates or overwhelming the database, the system decouples **rendering**, **ephemeral presence**, and **durable state**:
+* **CRDT Sync (`Y.Map`):** Board elements are stored as values in a flat `Y.Map` keyed by element ID, synchronized over binary WebSockets (`ws`) using `y-protocols/sync`. Concurrent edits to **different** elements merge conflict-free; concurrent edits to the **same element** resolve as **last-writer-wins (LWW)**.
+* **Ephemeral Presence:** Cursor positions and selections travel on a separate `MSG_AWARENESS` binary channel so high-frequency pointer updates never bloat the Yjs document history or trigger DB snapshots.
+* **Redis Pub/Sub:** Used strictly for **cross-instance WebSocket fan-out** (tagged with `INSTANCE_ID` to prevent echo loops), not as a read cache.
+* **Spatial Indexing (Quadtree):** Partitions elements inside `±50,000` world bounds for viewport culling. Out-of-bounds elements are stored in a root `overflow` list so nothing is silently dropped.
+* **Persistence:** Mutations are coalesced into 5-second debounced full-state snapshots written to Neon PostgreSQL, with a final flush when the last socket leaves a room.
+* **Access Model:** Rooms are currently **anyone with the link** (no accounts or authentication).
 
 ```text
 ┌───────────────────┐         WebSockets (Binary)         ┌──────────────────────┐
@@ -62,16 +67,25 @@ To handle thousands of vector objects and high-frequency cursor telemetry withou
 
 ---
 
-## Benchmark Results (20 Concurrent Peers)
+## Benchmarks
 
-Measured via `server/src/benchmark.ts` simulating 20 concurrent WebSocket clients drawing 200 curved freehand strokes (30,000 raw vertices) alongside 30 Hz cursor telemetry:
+Run locally with `cd server && npx tsx src/benchmark.ts` (20 concurrent WebSocket clients, 10 strokes/client + 1 concurrent same-element LWW edit, **local echo excluded** from latency):
 
-| Metric | Baseline (Unoptimized) | CanvasSync | Improvement |
-| :--- | :--- | :--- | :--- |
-| **Stroke Vertex Count** | 30,000 pts | 2,400 pts (RDP $\epsilon=1.5$) | **-92.0% vertices** |
-| **Serialized Stroke Payload** | 1,338.3 KB | 99.4 KB | **-92.6% bandwidth** |
-| **CRDT Convergence (20 peers)** | — | 200 / 200 elements | **100% conflict-free** |
-| **PostgreSQL Snapshot Writes** | 200 writes | ~1–2 debounced snapshots | **~99% DB write reduction** |
+| Metric | Measured Result |
+| --- | --- |
+| Remote deliveries | 3,800 (20 peers) |
+| All-peer convergence | 201 / 201 elements (100% match) |
+| Concurrent same-element LWW | PASS (1 unique value across all peers) |
+| Sync latency (p50 / p95 / p99) | **37.10 ms / 130.49 ms / 202.28 ms** |
+| Session duration | 1.37 s |
+| RDP simplification (`ε = 1.5px`, synthetic sine fallback) | 30,000 → 2,400 pts (**-92.0%**), 1,338.3 KB → 99.4 KB (**-92.6%**) |
+
+## Limitations & Trade-offs
+
+* **Last-Writer-Wins per element:** Replacing an element object in a flat `Y.Map` keeps the data model simple, but simultaneous edits to different fields of the *same* shape (e.g., color vs. position) overwrite each other.
+* **Full-state snapshots:** `Y.encodeStateAsUpdate` writes the entire room snapshot every 5s when dirty; at very large board sizes, incremental update logs with periodic compaction would be needed.
+* **No authentication:** Rooms are link-accessible only; no role-based permissions or ownership checks.
+* **Worst-case Quadtree:** Highly clustered strokes inside a small region degrade past average-case pruning, though the `maxDepth = 8` cap prevents unbounded subdivision.
 
 ---
 

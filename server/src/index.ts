@@ -20,8 +20,11 @@ import {
 dotenv.config();
 
 const PORT = Number(process.env.PORT) || 3000;
+const CORS_ORIGIN = process.env.CORS_ORIGIN || '*';
+const MAX_WS_PAYLOAD_BYTES = 1024 * 1024; // 1 MB hard cap
+
 const app = express();
-app.use(cors());
+app.use(cors({ origin: CORS_ORIGIN }));
 app.use(express.json());
 
 const MSG_SYNC = 0;
@@ -37,12 +40,14 @@ interface Room {
 
 const rooms = new Map<string, Room>();
 const roomInitPromises = new Map<string, Promise<Room>>();
+let snapshotSaves = 0;
 
 app.get('/health', (_req, res) => {
   res.json({
     status: 'ok',
     instance: INSTANCE_ID,
     activeRooms: rooms.size,
+    snapshotSaves,
   });
 });
 
@@ -54,6 +59,7 @@ function scheduleSnapshotSave(roomId: string, room: Room) {
     try {
       const fullState = Y.encodeStateAsUpdate(room.doc);
       await saveBoardSnapshot(roomId, fullState);
+      snapshotSaves += 1;
       room.dirty = false;
       room.saveTimer = null;
       console.log(`[DB] Saved snapshot for room ${roomId} (${fullState.byteLength} bytes)`);
@@ -74,9 +80,8 @@ async function getOrCreateRoom(roomId: string): Promise<Room> {
   const initPromise = (async () => {
     const doc = new Y.Doc();
     const room: Room = { doc, conns: new Set(), saveTimer: null, dirty: false };
-    rooms.set(roomId, room);
 
-    // 1. Hydrate from PostgreSQL if a saved board exists
+    // 1. Hydrate from PostgreSQL FIRST (before exposing room in `rooms`)
     try {
       const savedState = await loadBoardSnapshot(roomId);
       if (savedState) {
@@ -90,7 +95,7 @@ async function getOrCreateRoom(roomId: string): Promise<Room> {
     // 2. Subscribe to Redis Pub/Sub channel for cross-instance sync
     await redisSub.subscribe(`room:${roomId}`);
 
-    // 3. Broadcast CRDT updates locally, across Redis, and schedule DB persistence
+    // 3. Attach CRDT update listener before exposing the room
     doc.on('update', (update: Uint8Array, origin: unknown) => {
       if (origin === 'db-load') return;
 
@@ -113,9 +118,13 @@ async function getOrCreateRoom(roomId: string): Promise<Room> {
       }
     });
 
-    roomInitPromises.delete(roomId);
+    // 4. Only publish to `rooms` once fully hydrated, subscribed, and wired up
+    rooms.set(roomId, room);
     return room;
-  })();
+  })().finally(() => {
+    // Always clean up so a failed init never permanently blocks future joiners
+    roomInitPromises.delete(roomId);
+  });
 
   roomInitPromises.set(roomId, initPromise);
   return initPromise;
@@ -151,7 +160,10 @@ redisSub.on('message', (channel: string, rawMessage: string) => {
 });
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ noServer: true });
+const wss = new WebSocketServer({
+  noServer: true,
+  maxPayload: MAX_WS_PAYLOAD_BYTES,
+});
 
 server.on('upgrade', (request, socket, head) => {
   const url = new URL(request.url || '', `http://${request.headers.host}`);
@@ -171,6 +183,7 @@ server.on('upgrade', (request, socket, head) => {
 wss.on('connection', (ws: WebSocket, roomId: string) => {
   const earlyMessages: Buffer[] = [];
   let activeRoom: Room | null = null;
+  let closed = false;
 
   const handleMessage = (data: Buffer) => {
     if (!activeRoom) {
@@ -206,41 +219,64 @@ wss.on('connection', (ws: WebSocket, roomId: string) => {
 
   ws.on('message', handleMessage);
 
-  getOrCreateRoom(roomId).then((room) => {
-    activeRoom = room;
-    room.conns.add(ws);
-    console.log(`[Room ${roomId}] Client joined (${room.conns.size} active)`);
+  getOrCreateRoom(roomId)
+    .then((room) => {
+      // Prevent adding a ghost connection if client dropped while hydrating
+      if (closed || ws.readyState !== WebSocket.OPEN) return;
 
-    // Send Sync Step 1 (includes hydrated Postgres state)
-    const encoder = encoding.createEncoder();
-    encoding.writeVarUint(encoder, MSG_SYNC);
-    syncProtocol.writeSyncStep1(encoder, room.doc);
-    ws.send(encoding.toUint8Array(encoder));
+      activeRoom = room;
+      room.conns.add(ws);
+      console.log(`[Room ${roomId}] Client joined (${room.conns.size} active)`);
 
-    // Replay any messages received while DB/Redis was initializing
-    while (earlyMessages.length > 0) {
-      const msg = earlyMessages.shift()!;
-      handleMessage(msg);
-    }
-  });
+      // Send Sync Step 1 (includes hydrated Postgres state)
+      const encoder = encoding.createEncoder();
+      encoding.writeVarUint(encoder, MSG_SYNC);
+      syncProtocol.writeSyncStep1(encoder, room.doc);
+      ws.send(encoding.toUint8Array(encoder));
+
+      // Replay any messages received while DB/Redis was initializing
+      while (earlyMessages.length > 0) {
+        const msg = earlyMessages.shift()!;
+        handleMessage(msg);
+      }
+    })
+    .catch((err) => {
+      console.error(`[Room ${roomId}] Initialization failed:`, err);
+      ws.close(1011, 'Room initialization failed');
+    });
 
   ws.on('close', async () => {
+    closed = true;
     if (!activeRoom) return;
-    activeRoom.conns.delete(ws);
-    console.log(`[Room ${roomId}] Client left (${activeRoom.conns.size} active)`);
 
-    if (activeRoom.conns.size === 0) {
-      if (activeRoom.saveTimer) {
-        clearTimeout(activeRoom.saveTimer);
-        activeRoom.saveTimer = null;
+    const room = activeRoom;
+    room.conns.delete(ws);
+    console.log(`[Room ${roomId}] Client left (${room.conns.size} active)`);
+
+    if (room.conns.size === 0) {
+      if (room.saveTimer) {
+        clearTimeout(room.saveTimer);
+        room.saveTimer = null;
       }
-      if (activeRoom.dirty) {
-        const fullState = Y.encodeStateAsUpdate(activeRoom.doc);
-        await saveBoardSnapshot(roomId, fullState).catch(console.error);
-        console.log(`[DB] Flushed final snapshot on room close: ${roomId}`);
+
+      if (room.dirty) {
+        const fullState = Y.encodeStateAsUpdate(room.doc);
+        try {
+          await saveBoardSnapshot(roomId, fullState);
+          snapshotSaves += 1;
+          room.dirty = false;
+          console.log(`[DB] Flushed final snapshot on room close: ${roomId}`);
+        } catch (err) {
+          console.error(`[DB] Final snapshot flush failed for room ${roomId}:`, err);
+        }
       }
-      await redisSub.unsubscribe(`room:${roomId}`).catch(console.error);
-      rooms.delete(roomId);
+
+      // CRITICAL: re-check after awaiting DB write in case a new client joined mid-flush
+      if (room.conns.size === 0) {
+        rooms.delete(roomId);
+        await redisSub.unsubscribe(`room:${roomId}`).catch(console.error);
+        room.doc.destroy();
+      }
     }
   });
 });

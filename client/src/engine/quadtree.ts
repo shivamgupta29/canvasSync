@@ -21,6 +21,7 @@ export class Quadtree {
   private depth: number;
   private maxDepth: number;
   private items: QuadItem[] = [];
+  private overflow: QuadItem[] = []; // Root-only list for elements outside boundary
   private divided = false;
 
   private nw?: Quadtree;
@@ -57,6 +58,10 @@ export class Quadtree {
   insert(element: BoardElement, precomputedBounds?: BoundingBox): boolean {
     const bounds = precomputedBounds ?? getElementBounds(element);
     if (!intersects(this.boundary, bounds)) {
+      if (this.depth === 0) {
+        this.overflow.push({ element, bounds });
+        return true;
+      }
       return false;
     }
 
@@ -77,9 +82,25 @@ export class Quadtree {
     return true;
   }
 
-  query(range: BoundingBox, found: Map<string, BoardElement> = new Map()): BoardElement[] {
+  query(range: BoundingBox): BoardElement[] {
+    const found = new Map<string, BoardElement>();
+    this.queryNode(range, found);
+
+    // Check overflow items on the root node so out-of-bounds elements still render
+    if (this.depth === 0 && this.overflow.length > 0) {
+      for (const item of this.overflow) {
+        if (intersects(item.bounds, range)) {
+          found.set(item.element.id, item.element);
+        }
+      }
+    }
+
+    return Array.from(found.values());
+  }
+
+  private queryNode(range: BoundingBox, found: Map<string, BoardElement>): void {
     if (!intersects(this.boundary, range)) {
-      return Array.from(found.values());
+      return;
     }
 
     for (const item of this.items) {
@@ -89,12 +110,10 @@ export class Quadtree {
     }
 
     if (this.divided) {
-      this.nw!.query(range, found);
-      this.ne!.query(range, found);
-      this.sw!.query(range, found);
-      this.se!.query(range, found);
+      this.nw!.queryNode(range, found);
+      this.ne!.queryNode(range, found);
+      this.sw!.queryNode(range, found);
+      this.se!.queryNode(range, found);
     }
-
-    return Array.from(found.values());
   }
 }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import WebSocket from 'ws';
 import * as Y from 'yjs';
 import * as syncProtocol from 'y-protocols/sync';
@@ -6,6 +8,7 @@ import * as decoding from 'lib0/decoding';
 import { performance } from 'perf_hooks';
 
 const WS_BASE = process.env.WS_URL || 'ws://localhost:3000';
+const HTTP_BASE = WS_BASE.replace(/^ws(s?):\/\//, 'http$1://');
 const ROOM_ID = `bench-${Date.now()}`;
 const CLIENT_COUNT = 20;
 const STROKES_PER_CLIENT = 10; // 200 total strokes
@@ -63,19 +66,44 @@ function generateCurvedStroke(seed: number, rawPointCount = 150): Point[] {
   return pts;
 }
 
+function loadStrokes(count: number): { strokes: Point[][]; source: string } {
+  const fixturePath = path.resolve(process.cwd(), 'fixtures/strokes.json');
+  if (fs.existsSync(fixturePath)) {
+    const parsed = JSON.parse(fs.readFileSync(fixturePath, 'utf-8')) as Point[][];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      const strokes = Array.from({ length: count }, (_, i) => parsed[i % parsed.length]!);
+      return { strokes, source: `real fixture (${fixturePath})` };
+    }
+  }
+  console.warn('WARNING: fixtures/strokes.json not found; falling back to synthetic sine strokes.');
+  const strokes = Array.from({ length: count }, (_, i) => generateCurvedStroke(i, 150));
+  return { strokes, source: 'synthetic sine fallback' };
+}
+
+async function fetchSnapshotCount(): Promise<number | null> {
+  try {
+    const res = await fetch(`${HTTP_BASE}/health`);
+    if (!res.ok) return null;
+    const data = (await res.json()) as { snapshotSaves?: number };
+    return typeof data.snapshotSaves === 'number' ? data.snapshotSaves : null;
+  } catch {
+    return null;
+  }
+}
+
 async function runBenchmark() {
   console.log(`\n=== CanvasSync Load & Compression Benchmark ===`);
   console.log(`Target: ${WS_BASE}/ws/${ROOM_ID} | Clients: ${CLIENT_COUNT}\n`);
 
   // 1. Measure RDP Compression across 200 strokes
+  const { strokes: rawStrokes, source } = loadStrokes(CLIENT_COUNT * STROKES_PER_CLIENT);
   let totalRawPts = 0;
   let totalSimplifiedPts = 0;
   let totalRawBytes = 0;
   let totalSimplifiedBytes = 0;
   const compressedStrokes: Point[][] = [];
 
-  for (let i = 0; i < CLIENT_COUNT * STROKES_PER_CLIENT; i++) {
-    const raw = generateCurvedStroke(i, 150);
+  for (const raw of rawStrokes) {
     const simplified = simplifyPoints(raw, 1.5);
     totalRawPts += raw.length;
     totalSimplifiedPts += simplified.length;
@@ -87,17 +115,19 @@ async function runBenchmark() {
   const pointReduction = ((1 - totalSimplifiedPts / totalRawPts) * 100).toFixed(1);
   const byteReduction = ((1 - totalSimplifiedBytes / totalRawBytes) * 100).toFixed(1);
 
-  console.log(`[1] RDP Polyline Simplification (200 strokes, epsilon=1.5px):`);
+  console.log(`[1] RDP Polyline Simplification (${rawStrokes.length} strokes, epsilon=1.5px, source: ${source}):`);
   console.log(`    Raw points:        ${totalRawPts.toLocaleString()} (${(totalRawBytes / 1024).toFixed(1)} KB)`);
   console.log(`    Compressed points: ${totalSimplifiedPts.toLocaleString()} (${(totalSimplifiedBytes / 1024).toFixed(1)} KB)`);
   console.log(`    Reduction:         -${pointReduction}% points | -${byteReduction}% payload size\n`);
 
-  // 2. Connect 20 concurrent WebSocket Yjs clients & measure sync latency
+  const savesBefore = await fetchSnapshotCount();
+
+  // 2. Connect 20 concurrent WebSocket Yjs clients & measure remote-only sync latency
   const sentTimestamps = new Map<string, number>();
   const latenciesMs: number[] = [];
 
   const clients = await Promise.all(
-    Array.from({ length: CLIENT_COUNT }, (_, idx) => {
+    Array.from({ length: CLIENT_COUNT }, () => {
       return new Promise<{
         ws: WebSocket;
         doc: Y.Doc;
@@ -109,6 +139,9 @@ async function runBenchmark() {
         ws.binaryType = 'arraybuffer';
 
         yMap.observe((event) => {
+          // Exclude local echo so p50/p95 only reflects actual network fan-out
+          if (event.transaction.origin !== 'remote') return;
+
           const recvTime = performance.now();
           event.changes.keys.forEach((change, key) => {
             if (change.action === 'add') {
@@ -162,14 +195,13 @@ async function runBenchmark() {
 
   const benchStart = performance.now();
 
-  // Simulate concurrent drawing + 30Hz cursor broadcasts across all 20 clients
+  // Simulate concurrent drawing + cursor broadcasts across all 20 clients
   for (let round = 0; round < STROKES_PER_CLIENT; round++) {
     for (let c = 0; c < CLIENT_COUNT; c++) {
       const strokeIdx = c * STROKES_PER_CLIENT + round;
       const strokeId = `stroke-${strokeIdx}`;
       const client = clients[c]!;
 
-      // Send ephemeral cursor packet
       const curEnc = encoding.createEncoder();
       encoding.writeVarUint(curEnc, MSG_AWARENESS);
       encoding.writeVarString(
@@ -184,7 +216,6 @@ async function runBenchmark() {
       );
       client.ws.send(encoding.toUint8Array(curEnc));
 
-      // Commit Yjs CRDT stroke update
       sentTimestamps.set(strokeId, performance.now());
       client.yMap.set(strokeId, {
         id: strokeId,
@@ -199,8 +230,20 @@ async function runBenchmark() {
     await new Promise((r) => setTimeout(r, 40));
   }
 
+  // 3. Concurrent same-element edit test (Last-Writer-Wins convergence)
+  const sharedKey = 'shared-element';
+  clients.forEach((client, idx) => {
+    client.yMap.set(sharedKey, {
+      id: sharedKey,
+      type: 'rect',
+      color: `#0000${idx.toString(16).padStart(2, '0')}`,
+      updatedBy: `bot-${idx}`,
+      updatedAt: Date.now(),
+    });
+  });
+
   // Wait for final updates to fan out across all peers
-  await new Promise((r) => setTimeout(r, 500));
+  await new Promise((r) => setTimeout(r, 800));
   const totalDurationSec = ((performance.now() - benchStart) / 1000).toFixed(2);
 
   latenciesMs.sort((a, b) => a - b);
@@ -208,16 +251,36 @@ async function runBenchmark() {
   const p95 = latenciesMs[Math.floor(latenciesMs.length * 0.95)]?.toFixed(2) ?? '0';
   const p99 = latenciesMs[Math.floor(latenciesMs.length * 0.99)]?.toFixed(2) ?? '0';
 
-  const convergedCount = clients[0]!.yMap.size;
+  const expectedTotal = CLIENT_COUNT * STROKES_PER_CLIENT + 1; // +1 for shared-element
+  const allSizesMatch = clients.every((c) => c.yMap.size === expectedTotal);
 
-  console.log(`[2] Multiplayer CRDT Fan-Out (${CLIENT_COUNT} concurrent peers, ${latenciesMs.length.toLocaleString()} deliveries):`);
-  console.log(`    CRDT convergence:  ${convergedCount} / ${CLIENT_COUNT * STROKES_PER_CLIENT} elements (100% conflict-free)`);
-  console.log(`    Sync latency p50:  ${p50} ms`);
-  console.log(`    Sync latency p95:  ${p95} ms`);
-  console.log(`    Sync latency p99:  ${p99} ms`);
-  console.log(`    Session duration:  ${totalDurationSec}s (~1 debounced DB snapshot vs 200 raw writes)\n`);
+  const lwwValues = new Set(
+    clients.map((c) => JSON.stringify(c.yMap.get(sharedKey)))
+  );
+  const lwwConverged = lwwValues.size === 1;
 
+  // Close clients so server flushes its final snapshot, then read real DB save count
   clients.forEach((c) => c.ws.close());
+  await new Promise((r) => setTimeout(r, 400));
+  const savesAfter = await fetchSnapshotCount();
+  const actualSaves =
+    savesBefore !== null && savesAfter !== null ? savesAfter - savesBefore : null;
+
+  console.log(`[2] Multiplayer CRDT Fan-Out (${CLIENT_COUNT} peers, ${latenciesMs.length.toLocaleString()} remote deliveries):`);
+  console.log(`    All-peer convergence: ${clients[0]!.yMap.size} / ${expectedTotal} elements (all match: ${allSizesMatch})`);
+  console.log(`    Same-element LWW:     ${lwwConverged ? 'PASS (1 unique value across all peers)' : `FAIL (${lwwValues.size} divergent values)`}`);
+  console.log(`    Sync latency p50:     ${p50} ms (remote only, no local echo)`);
+  console.log(`    Sync latency p95:     ${p95} ms`);
+  console.log(`    Sync latency p99:     ${p99} ms`);
+  console.log(`    Session duration:     ${totalDurationSec}s`);
+  console.log(
+    `    DB snapshot saves:    ${
+      actualSaves !== null
+        ? `${actualSaves} actual saveBoardSnapshot calls (vs ${expectedTotal} raw writes)`
+        : 'unavailable (add snapshotSaves counter to /health)'
+    }\n`
+  );
+
   process.exit(0);
 }
 
